@@ -49,12 +49,30 @@ const MAX_TOKENS_FIELDS: { value: string; label: string }[] = [
   { value: NONE, label: "max_tokens (Default)" },
   { value: "max_completion_tokens", label: "max_completion_tokens" },
 ];
+type LLMFormat = LLMProfile["format"];
+
+const MODEL_PLACEHOLDERS: Record<LLMFormat, string> = {
+  anthropic: "claude-opus-4-8",
+  openai: "gpt-4o",
+  "openai-responses": "gpt-5",
+  openrouter: "anthropic/claude-sonnet-4",
+};
+
+const BASE_URL_PLACEHOLDERS: Record<LLMFormat, string> = {
+  anthropic: "https://api.anthropic.com",
+  openai: "https://api.openai.com/v1",
+  "openai-responses": "https://api.openai.com/v1",
+  openrouter: "https://openrouter.ai/api/v1 (default)",
+};
+
 // 另外两种格式各自定死了字段名，选项对它们无意义，说明文案里直接讲清楚。
-const MAX_TOKENS_FIELD_HINTS: Record<string, string> = {
+const MAX_TOKENS_FIELD_HINTS: Record<LLMFormat, string> = {
   openai:
     "Which key to send for limit. max_tokens is default and recognized by most compatible gateways; OpenAI official inference models (o-series / GPT-5) only accept max_completion_tokens and will error on max_tokens. unsupported_parameter.",
-  anthropic: "Only OpenAI format optional; Anthropic field names are fixed max_tokens.",
-  "openai-responses": "Only OpenAI format optional; Responses API field names are fixed max_output_tokens.",
+  openrouter:
+    "OpenRouter uses Chat Completions format. max_tokens is default and works across routed providers; switch to max_completion_tokens if a specific upstream model requires it.",
+  anthropic: "Only OpenAI / OpenRouter format optional; Anthropic field names are fixed max_tokens.",
+  "openai-responses": "Only OpenAI / OpenRouter format optional; Responses API field names are fixed max_output_tokens.",
 };
 const EFFORT_LEVELS: { value: string; label: string }[] = [
   { value: NONE, label: "Do not send (default)" },
@@ -311,7 +329,7 @@ function ProfileSheet({
 }) {
   const isNew = !profile;
   const [name, setName] = React.useState("");
-  const [format, setFormat] = React.useState<"anthropic" | "openai" | "openai-responses">("anthropic");
+  const [format, setFormat] = React.useState<LLMFormat>("anthropic");
   const [model, setModel] = React.useState("");
   const [baseUrl, setBaseUrl] = React.useState("");
   const [proxy, setProxy] = React.useState("");
@@ -332,15 +350,31 @@ function ProfileSheet({
   const [testing, setTesting] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [models, setModels] = React.useState<string[]>([]);
+  const [modelQuery, setModelQuery] = React.useState("");
   const [loadingModels, setLoadingModels] = React.useState(false);
   const [modelsOpen, setModelsOpen] = React.useState(false);
+
+  const isChatCompletions = format === "openai" || format === "openrouter";
+
+  const filteredModels = React.useMemo(() => {
+    const terms = modelQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (terms.length === 0) return models;
+    return models.filter((m) => {
+      const low = m.toLowerCase();
+      return terms.every((t) => low.includes(t));
+    });
+  }, [models, modelQuery]);
 
   // 每次打开时从传入的 profile 灌一遍表单（新建则重置为默认值）。抽屉关掉再打开
   // 就是一次干净的开始，不会留下上一个配置的残影。
   React.useEffect(() => {
     if (!open) return;
     setName(profile?.name ?? "");
-    setFormat(profile?.format === "openai" || profile?.format === "openai-responses" ? profile.format : "anthropic");
+    setFormat(
+      profile?.format === "openai" || profile?.format === "openai-responses" || profile?.format === "openrouter"
+        ? profile.format
+        : "anthropic",
+    );
     setModel(profile?.model ?? "");
     setBaseUrl(profile?.base_url ?? "");
     setProxy(profile?.proxy ?? "");
@@ -359,6 +393,7 @@ function ProfileSheet({
     setApiKey("");
     setKeyHint(profile?.api_key_hint ?? "");
     setModels([]);
+    setModelQuery("");
     setModelsOpen(false);
   }, [open, profile]);
 
@@ -368,6 +403,7 @@ function ProfileSheet({
     if (loadingModels) return;
     setLoadingModels(true);
     setModels([]);
+    setModelQuery("");
     try {
       const r = await api.fetchLLMModels(format, baseUrl, apiKey, proxy, profileId);
       if (r.ok && r.models && r.models.length > 0) {
@@ -401,6 +437,8 @@ function ProfileSheet({
         profileId,
         streaming,
         sessionHeaderKey.trim(),
+        Math.max(0, Number(maxTokens) || 0),
+        isChatCompletions ? toStore(maxTokensField) : "",
       );
       // 回复内容一并展示：看得见模型确实说了话，才算和会话里跑通是一回事。
       if (r.ok)
@@ -440,9 +478,9 @@ function ProfileSheet({
         pool_exclude: poolExclude,
         streaming,
         max_tokens: Math.max(0, Number(maxTokens) || 0),
-        // 字段名开关只对 openai(Chat Completions) 有意义，其它格式一律回落到默认；
+        // 字段名开关只对 openai / openrouter (Chat Completions) 有意义，其它格式一律回落到默认；
         // 后端也会再做一次同样的归一化，这里只是别让 UI 送出自相矛盾的值。
-        max_tokens_field: format === "openai" ? toStore(maxTokensField) : "",
+        max_tokens_field: isChatCompletions ? toStore(maxTokensField) : "",
         session_header_key: sessionHeaderKey.trim(),
         retry,
       });
@@ -492,7 +530,7 @@ function ProfileSheet({
             </div>
             <div className="grid gap-2">
               <Label>Format</Label>
-              <Select value={format} onValueChange={(v) => setFormat(v as "anthropic" | "openai" | "openai-responses")}>
+              <Select value={format} onValueChange={(v) => setFormat(v as LLMFormat)}>
                 <SelectTrigger>
                   <SelectValue placeholder="Select format" />
                 </SelectTrigger>
@@ -500,6 +538,7 @@ function ProfileSheet({
                   <SelectItem value="anthropic">Anthropic</SelectItem>
                   <SelectItem value="openai">OpenAI (Chat Completions)</SelectItem>
                   <SelectItem value="openai-responses">OpenAI (Responses API)</SelectItem>
+                  <SelectItem value="openrouter">OpenRouter</SelectItem>
                 </SelectContent>
               </Select>
             </div>
@@ -511,7 +550,7 @@ function ProfileSheet({
               <Input
                 id="p-model"
                 className="font-mono"
-                placeholder="claude-opus-4-8"
+                placeholder={MODEL_PLACEHOLDERS[format]}
                 value={model}
                 onChange={(e) => setModel(e.target.value)}
               />
@@ -532,20 +571,36 @@ function ProfileSheet({
                   </Button>
                 </PopoverTrigger>
                 {models.length > 0 && (
-                  <PopoverContent className="max-h-72 w-72 gap-0 overflow-y-auto overscroll-contain p-1" align="end">
-                    {models.map((m) => (
-                      <button
-                        key={m}
-                        type="button"
-                        className="w-full shrink-0 rounded-md px-2 py-1.5 text-left font-mono text-xs hover:bg-accent hover:text-accent-foreground"
-                        onClick={() => {
-                          setModel(m);
-                          setModelsOpen(false);
-                        }}
-                      >
-                        {m}
-                      </button>
-                    ))}
+                  <PopoverContent className="w-80 p-0" align="end">
+                    <div className="flex items-center gap-2 border-b p-2">
+                      <Input
+                        className="h-8 font-mono text-xs"
+                        placeholder="Filter models… (e.g., claude, gpt, gemini)"
+                        value={modelQuery}
+                        onChange={(e) => setModelQuery(e.target.value)}
+                      />
+                      <span className="shrink-0 text-muted-foreground text-xs">
+                        {filteredModels.length}/{models.length}
+                      </span>
+                    </div>
+                    <div className="max-h-72 overflow-y-auto overscroll-contain p-1">
+                      {filteredModels.map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          className="w-full shrink-0 rounded-md px-2 py-1.5 text-left font-mono text-xs hover:bg-accent hover:text-accent-foreground"
+                          onClick={() => {
+                            setModel(m);
+                            setModelsOpen(false);
+                          }}
+                        >
+                          {m}
+                        </button>
+                      ))}
+                      {filteredModels.length === 0 && (
+                        <div className="px-2 py-4 text-center text-muted-foreground text-xs">No matching models</div>
+                      )}
+                    </div>
                   </PopoverContent>
                 )}
               </Popover>
@@ -557,10 +612,16 @@ function ProfileSheet({
             <Input
               id="p-base-url"
               className="font-mono"
-              placeholder="https://api.openai.com/v1"
+              placeholder={BASE_URL_PLACEHOLDERS[format]}
               value={baseUrl}
               onChange={(e) => setBaseUrl(e.target.value)}
             />
+            {format === "openrouter" && (
+              <p className="text-muted-foreground text-xs">
+                Leave empty to use <code className="font-mono">https://openrouter.ai/api/v1</code> automatically. Click
+                the refresh button next to Model to browse and search OpenRouter’s catalog.
+              </p>
+            )}
           </div>
 
           <div className="grid gap-2">
@@ -599,7 +660,9 @@ function ProfileSheet({
             <Input
               id="p-api-key"
               type="password"
-              placeholder={keyHint ? `Set (${keyHint}), Leave empty to keep unchanged` : "sk-…"}
+              placeholder={
+                keyHint ? `Set (${keyHint}), Leave empty to keep unchanged` : format === "openrouter" ? "sk-or-v1-…" : "sk-…"
+              }
               value={apiKey}
               onChange={(e) => setApiKey(e.target.value)}
             />
@@ -700,9 +763,9 @@ function ProfileSheet({
                 <p className="text-muted-foreground text-xs">{MAX_TOKENS_FIELD_HINTS[format]}</p>
               </div>
               <Select
-                value={format === "openai" ? maxTokensField : NONE}
+                value={isChatCompletions ? maxTokensField : NONE}
                 onValueChange={setMaxTokensField}
-                disabled={format !== "openai"}
+                disabled={!isChatCompletions}
               >
                 <SelectTrigger className="w-56 shrink-0">
                   <SelectValue />
