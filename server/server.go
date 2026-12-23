@@ -1374,6 +1374,8 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		ReasoningEffort  string `json:"reasoning_effort"`
 		ProfileID        *int64 `json:"profile_id"`         // 测已存 profile 时传入：api_key 为空则用它存的 key
 		Streaming        *bool  `json:"streaming"`          // 省略=流式，与保存 profile 时同一套默认
+		MaxTokens        int    `json:"max_tokens"`         // 非 0=测试时也沿用该输出上限（避免低余额 OpenRouter 账号被 8192 预扣拒绝）
+		MaxTokensField   string `json:"max_tokens_field"`   // openai/openrouter 格式下的输出上限字段名
 		SessionHeaderKey string `json:"session_header_key"` // 非空=测试时也带该自定义会话头，值为一次性随机 session id
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -1389,6 +1391,12 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	// 暴露，而不是等会话里才发现"测试通过的配置根本跑不动"。
 	if req.Streaming != nil {
 		cfg.Stream = *req.Streaming
+	}
+	if req.MaxTokens > 0 {
+		cfg.MaxTokens = req.MaxTokens
+	}
+	if cfg.Format == llm.FormatOpenAI && req.MaxTokensField == llm.MaxTokensFieldCompletion {
+		cfg.MaxTokensField = llm.MaxTokensFieldCompletion
 	}
 	// 自定义会话头名照该配置来：非空则测试请求也发这个头(值为一次性随机 session id，
 	// 见 TestConnection)。opencode zen 等强制要求 x-opencode-session 的端点，缺了它

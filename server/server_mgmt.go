@@ -15,6 +15,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"text/template"
@@ -1815,7 +1816,7 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	if p.MaxTokens < 0 {
 		p.MaxTokens = 0
 	}
-	if p.Format != "openai" || p.MaxTokensField != llm.MaxTokensFieldCompletion {
+	if (p.Format != "openai" && p.Format != "openrouter") || p.MaxTokensField != llm.MaxTokensFieldCompletion {
 		p.MaxTokensField = ""
 	}
 	id, err := pg.SaveProfile(&p)
@@ -1978,7 +1979,7 @@ func (s *Server) pgLLMPoolReset(w http.ResponseWriter, r *http.Request) {
 // the OpenAI path, it falls back to the OpenAI endpoint at the stripped root.
 func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Provider  string `json:"provider"` // "openai" | "anthropic"
+		Provider  string `json:"provider"` // "openai" | "openai-responses" | "openrouter" | "anthropic"
 		BaseURL   string `json:"base_url"`
 		APIKey    string `json:"api_key"`
 		Proxy     string `json:"proxy"`
@@ -1995,13 +1996,15 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 			apiKey = p.APIKey
 		}
 	}
-	if apiKey == "" {
+	provider := strings.TrimSpace(req.Provider)
+	// OpenRouter's /api/v1/models catalog is publicly readable, so allow browsing
+	// models before pasting an API key; other providers require credentials.
+	if apiKey == "" && provider != "openrouter" {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": "API Key not provided"})
 		return
 	}
 
 	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
-	provider := strings.TrimSpace(req.Provider)
 
 	// Candidate endpoints to try in order. Some Anthropic-compatible providers
 	// (e.g. DeepSeek) implement /v1/messages under an /anthropic path but expose
@@ -2013,7 +2016,16 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	}
 	bearerHdr := func() http.Header {
 		h := http.Header{}
-		h.Set("Authorization", "Bearer "+apiKey)
+		if apiKey != "" {
+			h.Set("Authorization", "Bearer "+apiKey)
+		}
+		return h
+	}
+	openRouterHdr := func() http.Header {
+		h := agent.OpenRouterHeaders()
+		if apiKey != "" {
+			h.Set("Authorization", "Bearer "+apiKey)
+		}
 		return h
 	}
 	anthropicHdr := func() http.Header {
@@ -2025,6 +2037,12 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 
 	var candidates []candidate
 	switch provider {
+	case "openrouter":
+		if baseURL == "" {
+			baseURL = agent.OpenRouterDefaultBaseURL
+		}
+		b := strings.TrimRight(strings.TrimSuffix(strings.TrimSuffix(baseURL, "/chat/completions"), "/models"), "/")
+		candidates = append(candidates, candidate{b + "/models", openRouterHdr()})
 	case "openai", "openai-responses":
 		// Responses API shares the OpenAI model list at /v1/models; tolerate a full
 		// endpoint URL of either format.
@@ -2073,13 +2091,13 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 			lastErr = "Request failed: " + err.Error()
 			continue
 		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			lastErr = fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body[:min(len(body), 512)]))
 			continue
 		}
-		// Both OpenAI and Anthropic return {"data": [{"id": "..."},...]}.
+		// OpenAI, OpenRouter, and Anthropic all return {"data": [{"id": "..."},...]}.
 		var parsed struct {
 			Data []struct {
 				ID string `json:"id"`
@@ -2094,6 +2112,9 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 			if m.ID != "" {
 				models = append(models, m.ID)
 			}
+		}
+		if provider == "openrouter" {
+			sort.Strings(models)
 		}
 		if len(models) > 0 {
 			writeJSON(w, 200, map[string]any{"ok": true, "models": models})

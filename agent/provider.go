@@ -28,12 +28,23 @@ import (
 	"github.com/Autumn-27/norma/transcript"
 )
 
+// OpenRouter defaults and attribution headers.
+const (
+	OpenRouterDefaultBaseURL = "https://openrouter.ai/api/v1"
+	OpenRouterDefaultModel   = "anthropic/claude-sonnet-4"
+	OpenRouterDefaultReferer = "https://github.com/Autumn-27/artex"
+	OpenRouterDefaultTitle   = "ARTEX"
+)
+
 // Config describes the LLM backend resolved from the environment.
 type Config struct {
-	Format  llm.Format
-	BaseURL string
-	APIKey  string
-	Model   string
+	Format llm.Format
+	// ProviderName optionally overrides the logical provider name returned by
+	// Provider() (e.g. "openrouter", which uses llm.FormatOpenAI on the wire).
+	ProviderName string
+	BaseURL      string
+	APIKey       string
+	Model        string
 	// Proxy routes all LLM requests through the given proxy URL (http/https/socks5,
 	// optionally with user:pass@ credentials). Empty means direct — it does NOT
 	// fall back to the standard *_PROXY environment variables.
@@ -137,15 +148,16 @@ func compactionConfig(windowTokens int) *compaction.Config {
 
 // FromEnv resolves the LLM provider config:
 //
-//	ARTEX_LLM_PROVIDER = anthropic|openai (default: inferred from keys)
+//	ARTEX_LLM_PROVIDER = anthropic|openai|openai-responses|openrouter (default: inferred from keys)
 //	ARTEX_LLM_MODEL    = model id        (default: per provider)
 //	ARTEX_LLM_BASE_URL = endpoint        (optional)
 //	ARTEX_LLM_PROXY    = proxy URL        (optional; http/https/socks5)
-//	ANTHROPIC_API_KEY / OPENAI_API_KEY         = credentials
+//	ANTHROPIC_API_KEY / OPENAI_API_KEY / OPENROUTER_API_KEY = credentials
 func FromEnv() (Config, bool) {
-	prov := os.Getenv("ARTEX_LLM_PROVIDER")
+	prov := strings.TrimSpace(os.Getenv("ARTEX_LLM_PROVIDER"))
 	anthKey := os.Getenv("ANTHROPIC_API_KEY")
 	oaiKey := os.Getenv("OPENAI_API_KEY")
+	orKey := os.Getenv("OPENROUTER_API_KEY")
 
 	if prov == "" {
 		switch {
@@ -153,14 +165,16 @@ func FromEnv() (Config, bool) {
 			prov = "anthropic"
 		case oaiKey != "":
 			prov = "openai"
+		case orKey != "":
+			prov = "openrouter"
 		default:
 			return Config{}, false
 		}
 	}
 
 	c := Config{
-		BaseURL: os.Getenv("ARTEX_LLM_BASE_URL"),
-		Model:   os.Getenv("ARTEX_LLM_MODEL"),
+		BaseURL: strings.TrimRight(strings.TrimSpace(os.Getenv("ARTEX_LLM_BASE_URL")), "/"),
+		Model:   strings.TrimSpace(os.Getenv("ARTEX_LLM_MODEL")),
 		Proxy:   strings.TrimSpace(os.Getenv("ARTEX_LLM_PROXY")),
 		// 默认流式;ARTEX_LLM_STREAM=false/0/off 显式关闭走非流式。
 		Stream: !isFalsy(os.Getenv("ARTEX_LLM_STREAM")),
@@ -178,6 +192,17 @@ func FromEnv() (Config, bool) {
 		if c.Model == "" {
 			c.Model = "gpt-5"
 		}
+	case "openrouter":
+		c.Format = llm.FormatOpenAI
+		c.ProviderName = "openrouter"
+		c.APIKey = orKey
+		if c.APIKey == "" {
+			c.APIKey = oaiKey
+		}
+		c.BaseURL = normalizeOpenRouterBaseURL(c.BaseURL)
+		if c.Model == "" {
+			c.Model = OpenRouterDefaultModel
+		}
 	default:
 		c.Format = llm.FormatAnthropic
 		c.APIKey = anthKey
@@ -189,6 +214,46 @@ func FromEnv() (Config, bool) {
 		return Config{}, false
 	}
 	return c, true
+}
+
+// normalizeOpenRouterBaseURL strips full endpoint suffixes and falls back to
+// OpenRouter's default API base when empty.
+func normalizeOpenRouterBaseURL(baseURL string) string {
+	b := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	b = strings.TrimRight(strings.TrimSuffix(b, "/chat/completions"), "/")
+	b = strings.TrimRight(strings.TrimSuffix(b, "/models"), "/")
+	if b == "" {
+		return OpenRouterDefaultBaseURL
+	}
+	return b
+}
+
+// isOpenRouterURL reports whether baseURL targets OpenRouter's host.
+func isOpenRouterURL(baseURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "openrouter.ai" || strings.HasSuffix(host, ".openrouter.ai")
+}
+
+// OpenRouterHeaders returns the recommended attribution headers for OpenRouter
+// requests (HTTP-Referer and X-Title), overridable via OPENROUTER_HTTP_REFERER
+// and OPENROUTER_APP_TITLE environment variables.
+func OpenRouterHeaders() http.Header {
+	h := http.Header{}
+	referer := strings.TrimSpace(os.Getenv("OPENROUTER_HTTP_REFERER"))
+	if referer == "" {
+		referer = OpenRouterDefaultReferer
+	}
+	title := strings.TrimSpace(os.Getenv("OPENROUTER_APP_TITLE"))
+	if title == "" {
+		title = OpenRouterDefaultTitle
+	}
+	h.Set("HTTP-Referer", referer)
+	h.Set("X-Title", title)
+	return h
 }
 
 // ConfigFrom builds a Config from UI-provided strings (provider defaults to
@@ -218,6 +283,13 @@ func ConfigFrom(provider, model, baseURL, apiKey, proxy string) Config {
 		if c.Model == "" {
 			c.Model = "gpt-5"
 		}
+	case "openrouter":
+		c.Format = llm.FormatOpenAI
+		c.ProviderName = "openrouter"
+		c.BaseURL = normalizeOpenRouterBaseURL(c.BaseURL)
+		if c.Model == "" {
+			c.Model = OpenRouterDefaultModel
+		}
 	default:
 		c.Format = llm.FormatAnthropic
 		// provider appends "/v1/messages".
@@ -239,8 +311,11 @@ func isFalsy(s string) bool {
 	return false
 }
 
-// Provider returns the short provider name ("anthropic"/"openai").
+// Provider returns the short provider name ("anthropic"/"openai"/"openai-responses"/"openrouter").
 func (c Config) Provider() string {
+	if c.ProviderName != "" {
+		return c.ProviderName
+	}
 	switch c.Format {
 	case llm.FormatOpenAI:
 		return "openai"
@@ -254,7 +329,8 @@ func (c Config) Provider() string {
 // limiter lives on the single provider instance — so planner + all workers +
 // main agent (which share this provider) are bounded by one shared rate limit.
 func (c Config) NewProvider() (llm.Provider, error) {
-	client, err := quotaAwareHTTPClient(c.Proxy, c.SessionHeaderKey)
+	openRouter := c.ProviderName == "openrouter" || isOpenRouterURL(c.BaseURL)
+	client, err := newQuotaAwareHTTPClient(c.Proxy, c.SessionHeaderKey, openRouter)
 	if err != nil {
 		return nil, err
 	}
@@ -307,7 +383,7 @@ func IsQuotaExhaustedMessage(message string) bool {
 		"exceeded your current quota", "billing_hard_limit_reached",
 		"billing hard limit", "billing_not_active", "credit balance", "insufficient credit",
 		"insufficient balance", "balance is too low", "payment required", "status 402",
-		"out of credit", "quota depleted", "account overdue", "unpaid balance",
+		"out of credit", "requires more credits", "quota depleted", "account overdue", "unpaid balance",
 	}
 	for _, marker := range markers {
 		if strings.Contains(message, marker) {
@@ -333,9 +409,19 @@ type quotaAwareTransport struct {
 	// carries; its value is the session id read from the request context. Empty
 	// disables it. See Config.SessionHeaderKey.
 	sessionHeaderKey string
+	// openRouter injects OpenRouter attribution headers (HTTP-Referer / X-Title)
+	// when not already present on the outgoing request.
+	openRouter bool
 }
 
 func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.openRouter {
+		for k, vals := range OpenRouterHeaders() {
+			if req.Header.Get(k) == "" && len(vals) > 0 {
+				req.Header.Set(k, vals[0])
+			}
+		}
+	}
 	// Custom session-id header: name is user-configured, value is THIS run's
 	// session id (norma stashes it on the context via transcript.WithSessionID).
 	// Stable across a session's turns and distinct across sessions — exactly what
@@ -398,6 +484,10 @@ func requestBodySnapshot(req *http.Request) string {
 }
 
 func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) {
+	return newQuotaAwareHTTPClient(proxy, sessionHeaderKey, false)
+}
+
+func newQuotaAwareHTTPClient(proxy, sessionHeaderKey string, openRouter bool) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	proxy = strings.TrimSpace(proxy)
 	if proxy == "" {
@@ -416,7 +506,11 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) 
 		}
 		transport.Proxy = http.ProxyURL(proxyURL)
 	}
-	return &http.Client{Transport: quotaAwareTransport{base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey)}}, nil
+	return &http.Client{Transport: quotaAwareTransport{
+		base:             transport,
+		sessionHeaderKey: strings.TrimSpace(sessionHeaderKey),
+		openRouter:       openRouter,
+	}}, nil
 }
 
 // logTestConnection prints the raw HTTP status code(s) and response body of a
@@ -478,12 +572,16 @@ func TestConnection(ctx context.Context, c Config) (time.Duration, string, error
 	// 就撞到输出上限(finish=length)、被截断,连接测试虽仍算通(err=nil)但显示成
 	// "已中断/length/resume" 一团糟。给足预算让它把 OK 干净吐完(finish=stop)。
 	// EscalateMaxTokens 保持 false:不因截断而抬额重试,避免 resume 循环空烧。
+	maxTokens := 8192
+	if c.MaxTokens > 0 {
+		maxTokens = c.MaxTokens
+	}
 	reply, err := agentcore.Run(ctx, agentcore.Options{
 		Provider:       prov,
 		SystemPrompt:   []string{"You are a connection test. Output only the two characters OK—no thinking, no explanation, nothing else."},
 		PermissionMode: acperm.ModeBypass,
 		MaxTurns:       1,
-		MaxTokens:      8192,
+		MaxTokens:      maxTokens,
 		NonStreaming:   !c.Stream, // 用该 profile 的真实收发模式做连接测试
 	}, "ping")
 	lat := time.Since(start)
